@@ -32,7 +32,9 @@ still lets you fix a typo without correction fluid.
 
 **Fix mistakes**
 - Click any letter on the page, scroll over the paper, or use the arrow keys to bring the carriage there.
-- New letters are slipped in (Insert mode), or typed on top of the old ones (Strike over mode, toggled with the Insert key).
+- New letters are slipped in (Insert mode) and the rest of the text moves along to make room, over as many lines and
+  pages as it needs. Delete something and it moves back up. Or type on top of the old letters (Strike over mode, toggled
+  with the Insert key).
 - Page Up and Page Down swap earlier sheets back into the machine.
 - When you're done, press ⌘/Ctrl ↓ or click "back to where you left off".
 
@@ -120,6 +122,7 @@ It's a static site, so any static host works. On Vercel: import the repository, 
 | `js/config.js` | Page size, machine size, bindings, papers, finishes, themes, inks and sound lists |
 | `js/machine.js` | Draws the typewriter and animates the keys, typebars, ribbon and carriage |
 | `js/sheet.js` | Renders aged paper with slightly uneven, inky type |
+| `js/doc.js` | The book as one running text, wrapped into lines and pages after every edit |
 | `js/reader.js` | The open book and its page turns |
 | `js/sound.js` | The synthesised typewriter voices and background sounds |
 | `js/fx.js` | The ambience in the room: footage, the table, soft edges, and the faint "subtle" look |

@@ -23,15 +23,8 @@
   // ---------------- helpers ----------------
   const findBook = (id) => data.books.find((b) => b.id === id);
   const lastIdx = () => book.pages.length - 1;
-  const page = () => book.pages[lastIdx()];
-  const setPage = (t) => { book.pages[lastIdx()] = t; };
   const paperColor = (b) => (PAPERS.find((p) => p.id === b.paper) || PAPERS[1]).color;
   const leatherOf = (b) => LEATHERS.find((l) => l.id === b.leather) || LEATHERS[0];
-  function cursor() {
-    const lines = linesOf(lastIdx());
-    return { row: lines.length - 1, col: lines[lines.length - 1].length, lines };
-  }
-
   function toast(msg, action, ms = 3200) {
     const t = $('toast');
     t.replaceChildren();
@@ -60,6 +53,7 @@
 
   // ---------------- saving ----------------
   function persist() {
+    storeText();
     const ok = Store.save(data, view === 'desk' && book ? book.id : null);
     const st = $('save-status');
     st.classList.toggle('dirty', false);
@@ -311,6 +305,7 @@
           leather: LEATHERS.some((l) => l.id === b.leather) ? b.leather : 'oxblood',
           paper: PAPERS.some((p) => p.id === b.paper) ? b.paper : 'parchment',
           pages: b.pages.length ? b.pages : [''],
+          text: typeof b.text === 'string' ? b.text : undefined,
           saves: Array.isArray(b.saves) ? b.saves.filter((s) => s && Array.isArray(s.pages)) : [],
           created: +b.created || Date.now(),
           updated: +b.updated || Date.now(),
@@ -372,6 +367,7 @@
   }
 
   // ---- where the carriage is: page, line, column ----
+  // (right after an edit, `off` is also the exact place in the text: spaces at a wrapped line's end have no column)
   let cur = { p: 0, row: 0, col: 0 };
   let shownP = 0;      // which page is in the machine
   let goalCol = null;  // column remembered while rolling up and down
@@ -390,14 +386,28 @@
   function atEnd() { const e = endPos(lastIdx()); return cur.p === e.p && cur.row === e.row && cur.col === e.col; }
   function absIndex(L, row, col) { let i = 0; for (let r = 0; r < row; r++) i += L[r].length + 1; return i + col; }
   const place = (mode) => Machine.place(cur.row, cur.col, mode);
-  function setCur(row, col, mode) { cur.row = row; cur.col = col; place(mode); }
-  function commit(L) {
-    const text = L.join('\n');
-    book.pages[cur.p] = text;
-    lineCachePage = cur.p;
-    lineCacheText = text;
-    lineCache = L;
+  function setCur(row, col, mode) { cur = { p: cur.p, row, col }; place(mode); }
+
+  // ---- the book on the desk as one running text (see doc.js); book.pages is always laid out from it ----
+  let doc = { pages: null, text: '', lines: [] };
+
+  /** Read the text out of the book on the desk, if it isn't the one we already have. */
+  function loadDoc() {
+    if (doc.pages === book.pages) return false;
+    const text = Doc.load(book), lines = Doc.wrap(text), pages = Doc.toPages(text, lines);
+    if (!Doc.same(pages, book.pages)) book.pages = pages;
+    doc = { pages: book.pages, text, lines };
+    return true;
   }
+
+  /** Keep the running text with the book when the pages alone can't tell Enter from wrapping. */
+  function storeText() {
+    if (!book || doc.pages !== book.pages) return;
+    const t = Doc.extra(doc.text, doc.pages);
+    if (t === undefined) delete book.text; else book.text = t;
+  }
+
+  const caret = () => cur.off ?? Doc.offsetAt(doc.lines, cur);
 
   function makeSheet(i) {
     return Sheet.create({ text: book.pages[i], seed: pageSeed(book, i), folio: `- ${i + 1} -`, paper: paperColor(book) });
@@ -438,7 +448,8 @@
     fitDesk();
     $('save-status').textContent = 'Saved';
     $('save-status').classList.remove('dirty', 'err');
-    if (deskBookId === b.id && Machine.currentSheet()) {
+    const changed = loadDoc();
+    if (deskBookId === b.id && !changed && Machine.currentSheet()) {
       place('none');
       updateMeta(true);
       return;
@@ -478,7 +489,7 @@
   }
 
   // ---------------- actions ----------------
-  const WRITES = ['char', 'return', 'backspace', 'tab'];
+  const WRITES = ['char', 'return', 'backspace', 'tab', 'delete'];
 
   function act(a) {
     if (!book || view !== 'desk') return;
@@ -486,14 +497,13 @@
     if (busy) { if (queue.length < 300) queue.push(a); return; }
     hideHint();
     if (a.type !== 'vert') goalCol = null;
-    const end = atEnd();
     let changed = WRITES.includes(a.type);
     switch (a.type) {
-      case 'char': end ? typeChar(a.ch) : editChar(a.ch); break;
-      case 'return': end ? carriageReturn() : editReturn(); break;
-      case 'backspace': end ? backspace() : editBackspace(); break;
-      case 'tab': end ? tab() : editTab(); break;
-      case 'delete': changed = editDelete(); break;
+      case 'char': typeChar(a.ch); break;
+      case 'return': changed = carriageReturn(); break;
+      case 'backspace': changed = backspace(); break;
+      case 'tab': changed = tab(); break;
+      case 'delete': changed = del(); break;
       case 'vert': moveVert(a.d); break;
       case 'horiz': moveHoriz(a.d); break;
       case 'home': if (cur.col) { Sound.move(); setCur(cur.row, 0, 'jump'); } break;
@@ -502,7 +512,6 @@
       case 'page': flipSheet(a.d); break;
       case 'resume': resume(); break;
     }
-    if (end && WRITES.includes(a.type)) cur = endPos(lastIdx());
     updateMeta(false);
     if (changed) touch();
     if (quillOn && !a.quill) quillSeed();
@@ -513,240 +522,91 @@
     else { Machine.strike(ch); Sound.key(); }
   }
 
-  // ---------- writing at the end of the book (the normal flow) ----------
-  function typeChar(ch) {
-    const { row, col, lines } = cursor();
-    if (col >= COLS) {
-      // End of the line: carriage returns by itself, carrying a half-typed word down with it.
-      if (ch === ' ') { carriageReturn(); return; }
-      const line = lines[row];
-      const sp = line.lastIndexOf(' ');
-      let carry = '';
-      if (sp > 0 && line.length - sp - 1 < COLS - 4) {
-        carry = line.slice(sp + 1);
-        lines[row] = line.slice(0, sp).replace(/ +$/, '');
-        setPage(lines.join('\n'));
-      }
-      Sound.bell();
-      if (lines.length >= ROWS) {
-        render();
-        newPage(carry);
-        queue.unshift({ type: 'char', ch });
-        return;
-      }
-      setPage(page() + '\n' + carry + ch);
-      Machine.lever();
-      Sound.carriageReturn();
-      strikeFx(ch);
-      render(page().length - 1);
-      const c = cursor();
-      Machine.place(c.row, c.col, 'return');
+  // ---------- writing, anywhere in the book ----------
+  /** Replace `cut` characters at `at` with `ins`, lay the book out again, and put the carriage at `off`.
+      Everything after the edit moves along or back up by itself, over as many lines and pages as it takes. */
+  function edit(at, cut, ins, { off = at + ins.length, fresh = -1, mode = 'type' } = {}) {
+    const from = cur, pagesBefore = book.pages.length;
+    const text = doc.text.slice(0, at) + ins + doc.text.slice(at + cut);
+    const lines = Doc.wrap(text);
+    book.pages = Doc.toPages(text, lines);
+    doc = { pages: book.pages, text, lines };
+    cur = { ...Doc.posAt(lines, off), off };
+
+    if (cur.p !== from.p) {
+      turnSheet(cur.p > from.p);
+      if (cur.p > from.p && book.pages.length > pagesBefore && cur.p === lastIdx()) {
+        toast(`Page ${cur.p} is finished and bound into the book.`, { label: 'Flip through it', fn: () => openReader('end') }, 4200);
+      } else if (cur.p < from.p) toast(`Back to page ${cur.p + 1}.`);
       return;
     }
-    setPage(page() + ch);
+    const f = fresh < 0 ? null : Doc.posAt(lines, fresh);
+    render(f && f.p === cur.p ? absIndex(linesOf(f.p), f.row, f.col) : -1);
+    place(cur.row === from.row ? mode : 'return');
+  }
+
+  /** The carriage has moved on to another page: swap the sheet in the machine. */
+  function turnSheet(forward) {
+    busy = true;
+    if (forward) {
+      render();
+      Machine.lever();
+      Sound.pull();
+      Machine.ejectSheet();
+      Machine.place(0, 0, 'return');
+    } else Machine.retractSheet();
+    setTimeout(() => loadSheetAnimated(forward ? 'below' : 'above'), forward ? 520 : 300);
+  }
+
+  const striking = () => data.settings.mode === 'overtype' && cur.col < linesOf(cur.p)[cur.row].length;
+
+  function typeChar(ch) {
+    const at = caret(), { p, row } = cur;
     strikeFx(ch);
-    render(page().length - 1);
-    Machine.place(row, col + 1, 'type');
-    if (col + 1 === COLS - BELL_AT) Sound.bell();
+    edit(at, striking() ? 1 : 0, ch, { fresh: at });
+    if (cur.p !== p) Sound.bell();
+    else if (cur.row > row) { Sound.bell(); Machine.lever(); Sound.carriageReturn(); }
+    else if (cur.col === COLS - BELL_AT) Sound.bell();
   }
 
   function carriageReturn() {
-    const { row, lines } = cursor();
     Machine.pressKey('RET');
-    if (lines.length >= ROWS) { newPage(''); return; }
-    setPage(page() + '\n');
-    Machine.lever();
-    Sound.carriageReturn();
-    Machine.place(row + 1, 0, 'return');
+    if (data.settings.mode === 'overtype' && !atEnd()) { // striking over: just go down to the next line
+      if (cur.row < linesOf(cur.p).length - 1) { Machine.lever(); Sound.carriageReturn(); setCur(cur.row + 1, 0, 'return'); return false; }
+      if (cur.p < lastIdx()) { flipSheet(1, { row: 0, col: 0 }); return false; }
+      cur = endPos(cur.p);
+    }
+    const { p } = cur;
+    edit(caret(), 0, '\n');
+    if (cur.p === p) { Machine.lever(); Sound.carriageReturn(); }
+    return true;
   }
 
   function tab() {
-    const { col } = cursor();
     Machine.pressKey('TAB');
-    let n = TAB - (col % TAB);
-    if (col + n > COLS) n = COLS - col;
-    if (n <= 0) { carriageReturn(); return; }
-    setPage(page() + ' '.repeat(n));
     Sound.space();
-    const c = cursor();
-    Machine.place(c.row, c.col, 'return');
+    const n = TAB - (cur.col % TAB);
+    if (striking()) { setCur(cur.row, Math.min(cur.col + n, linesOf(cur.p)[cur.row].length), 'return'); return false; }
+    edit(caret(), 0, ' '.repeat(n), { mode: 'return' });
+    return true;
   }
 
   function backspace() {
     Machine.pressKey('BKSP');
-    const t = page();
-    if (t.length === 0) {
-      if (book.pages.length > 1) previousPage();
-      return;
-    }
-    const removed = t[t.length - 1];
-    setPage(t.slice(0, -1));
+    const at = caret();
+    if (at === 0) { Sound.bell(); return false; } // the very beginning of the book
     Sound.back();
-    render();
-    const { row, col } = cursor();
-    Machine.place(row, col, removed === '\n' ? 'return' : 'back');
-  }
-
-  /** The page is full: pull it out, bind it into the book, roll in a fresh sheet. */
-  function newPage(carry) {
-    busy = true;
-    Machine.lever();
-    Sound.pull();
-    Machine.ejectSheet();
-    book.pages.push(carry);
-    const idx = lastIdx();
-    shownP = idx;
-    Machine.place(0, 0, 'return');
-    setTimeout(() => {
-      const sheet = makeSheet(idx);
-      const target = Machine.coords(0, carry.length);
-      Machine.insertSheet(sheet, { x: target.x, y: MACH.CLIP + 30 });
-      Sound.feed(12);
-      Machine.place(0, carry.length, 'feed');
-      updateMeta(true);
-      setTimeout(finishBusy, 820);
-    }, 520);
-    touch();
-    toast(`Page ${idx} is finished and bound into the book.`, { label: 'Flip through it', fn: () => openReader('end') }, 4200);
-  }
-
-  /** Backspacing on an empty sheet takes it out and puts the previous page back in. */
-  function previousPage() {
-    busy = true;
-    Machine.retractSheet();
-    book.pages.pop();
-    shownP = lastIdx();
-    const { row, col } = cursor();
-    setTimeout(() => {
-      const sheet = makeSheet(lastIdx());
-      const target = Machine.coords(row, col);
-      Machine.insertSheet(sheet, { x: target.x, y: target.y - 700 });
-      Sound.feed(8);
-      Machine.place(row, col, 'feed');
-      updateMeta(true);
-      setTimeout(finishBusy, 820);
-    }, 300);
-    toast(`Back to page ${book.pages.length}.`);
-  }
-
-  // ---------- fixing text anywhere on a page ----------
-  /** Insert text at (row, col); words that no longer fit slide down onto the next line. */
-  function insertWithReflow(lines, row, col, text) {
-    const L = lines.slice();
-    L[row] = L[row].slice(0, col) + text + L[row].slice(col);
-    let cr = row, cc = col + text.length, frow = row, fcol = col;
-    for (let r = row; r < L.length && L[r].length > COLS; r++) {
-      const line = L[r];
-      const cut = line.lastIndexOf(' ', COLS);
-      let keep, rest, shift;
-      if (cut > 0) { keep = line.slice(0, cut); rest = line.slice(cut + 1); shift = cut + 1; }
-      else { keep = line.slice(0, COLS); rest = line.slice(COLS); shift = COLS; }
-      if (rest !== '') {
-        const next = L[r + 1];
-        const newPara = next === undefined || next === '' || next.startsWith(' ');
-        if (newPara) {
-          if (L.length >= ROWS) return null;
-          L.splice(r + 1, 0, rest);
-        } else {
-          L[r + 1] = rest + ' ' + next;
-        }
-      }
-      L[r] = keep.replace(/ +$/, '');
-      const move = (rr, c) => (rr === r && c >= shift && rest !== '' ? [r + 1, c - shift] : [rr, c]);
-      [cr, cc] = move(cr, cc);
-      [frow, fcol] = move(frow, fcol);
-    }
-    cr = Math.min(cr, L.length - 1);
-    cc = Math.min(cc, L[cr].length);
-    return { lines: L, row: cr, col: cc, frow, fcol };
-  }
-
-  function editChar(ch) {
-    const L = linesOf(cur.p);
-    const { row, col } = cur;
-    if (data.settings.mode === 'overtype' && col < L[row].length) {
-      L[row] = L[row].slice(0, col) + ch + L[row].slice(col + 1);
-      commit(L);
-      strikeFx(ch);
-      render(absIndex(L, row, col));
-      setCur(row, col + 1, 'type');
-      return;
-    }
-    const res = insertWithReflow(L, row, col, ch);
-    if (!res) { Sound.bell(); toast('No room left on this sheet. Remove something first.', null, 2600); return; }
-    commit(res.lines);
-    strikeFx(ch);
-    render(absIndex(res.lines, res.frow, res.fcol));
-    setCur(res.row, res.col, res.row !== row ? 'return' : 'type');
-  }
-
-  function editReturn() {
-    const L = linesOf(cur.p);
-    if (cur.row < L.length - 1) {
-      Machine.pressKey('RET'); Machine.lever(); Sound.carriageReturn();
-      setCur(cur.row + 1, 0, 'return');
-      return;
-    }
-    if (cur.p === lastIdx()) { // last line of the book: same as returning at the end
-      cur = endPos(cur.p);
-      carriageReturn();
-      cur = endPos(lastIdx());
-      return;
-    }
-    if (L.length < ROWS) {
-      L.push('');
-      commit(L);
-      Machine.pressKey('RET'); Machine.lever(); Sound.carriageReturn();
-      render();
-      setCur(cur.row + 1, 0, 'return');
-      return;
-    }
-    flipSheet(1, { row: 0, col: 0 });
-  }
-
-  function editBackspace() {
-    Machine.pressKey('BKSP');
-    const L = linesOf(cur.p);
-    const { row, col } = cur;
-    if (col > 0) {
-      L[row] = L[row].slice(0, col - 1) + L[row].slice(col);
-      commit(L); Sound.back(); render();
-      setCur(row, col - 1, 'back');
-      return;
-    }
-    if (row > 0) {
-      const prev = L[row - 1];
-      if (prev.length + L[row].length <= COLS) { L[row - 1] = prev + L[row]; L.splice(row, 1); commit(L); render(); }
-      Sound.back();
-      setCur(row - 1, prev.length, 'return');
-      return;
-    }
-    Sound.bell(); // top-left corner of the sheet
-  }
-
-  function editDelete() {
-    const L = linesOf(cur.p);
-    const { row, col } = cur;
-    if (col < L[row].length) L[row] = L[row].slice(0, col) + L[row].slice(col + 1);
-    else if (row < L.length - 1 && L[row].length + L[row + 1].length <= COLS) { L[row] += L[row + 1]; L.splice(row + 1, 1); }
-    else return false;
-    commit(L);
-    Machine.pressKey('BKSP'); Sound.back(); render(); place('type');
+    edit(at - 1, 1, '', { mode: 'back' });
     return true;
   }
 
-  function editTab() {
-    Machine.pressKey('TAB');
-    const n = TAB - (cur.col % TAB);
-    if (data.settings.mode === 'overtype') {
-      Sound.space();
-      setCur(cur.row, Math.min(cur.col + n, linesOf(cur.p)[cur.row].length), 'return');
-      return;
-    }
-    const res = insertWithReflow(linesOf(cur.p), cur.row, cur.col, ' '.repeat(n));
-    if (!res) { Sound.bell(); return; }
-    commit(res.lines); Sound.space(); render();
-    setCur(res.row, res.col, 'return');
+  function del() {
+    const at = caret();
+    if (at >= doc.text.length) return false;
+    Machine.pressKey('BKSP');
+    Sound.back();
+    edit(at, 1, '');
+    return true;
   }
 
   // ---------- moving around ----------
@@ -1136,12 +996,13 @@
   }
 
   function makeSavePoint(name) {
-    const { row } = cursor();
+    const { row } = endPos(lastIdx());
     const sp = {
       id: uid(),
       name: name || `Page ${book.pages.length}, line ${row + 1}`,
       at: Date.now(),
       pages: [...book.pages],
+      text: Doc.extra(doc.text, doc.pages),
       words: countWords(book.pages),
     };
     book.saves = book.saves || [];
@@ -1211,6 +1072,8 @@
     if (!yes) return;
     makeSavePoint(`Before restoring “${sp.name}”`);
     book.pages = [...sp.pages];
+    book.text = sp.text;
+    loadDoc();
     book._words = undefined;
     cur = endPos(lastIdx());
     persist();
